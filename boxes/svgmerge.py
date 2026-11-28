@@ -1,8 +1,12 @@
+# PlyFinity changes (2026-11-27): expose strict multi-sheet placements in millimetres.
 import logging
 import argparse
 import uuid
 import io
+import json
+import math
 import re
+from pathlib import Path
 
 import xml.etree.ElementTree as ET
 import rectpack
@@ -59,6 +63,10 @@ class SvgMerge:
         self.argparser.add_argument("--dpi", type=int, default=96, help="SVG resolution in dots-per-inch")
         self.argparser.add_argument("--margin", type=int, default=1, help="margin around outside of element in mm")
         self.argparser.add_argument("--output", type=str, default="merged.svg", help="name of resulting file")
+        self.argparser.add_argument("--placement-json", action="store_true",
+                                    help="Write the multi-panel placement plan in millimetres")
+        self.argparser.add_argument("--edge-clearance", type=float, default=0)
+        self.argparser.add_argument("--part-spacing", type=float, default=1)
 
     @staticmethod
     def parse_svg_groups(svg_file):
@@ -71,7 +79,7 @@ class SvgMerge:
         return groups, tree
 
     @staticmethod
-    def get_bbox_of_group(group):
+    def get_bbox_of_group(group, *, strict=False):
         """
         Get the bounding box of the SVG group
         """
@@ -127,6 +135,8 @@ class SvgMerge:
                     box = path.bbox()  # (min_x, max_x, min_y, max_y)
                     update_bbox([box[0], box[1]], [box[2], box[3]])
                 except Exception as e:
+                    if strict:
+                        raise ValueError("Invalid path in packed SVG") from e
                     print(f"Warning: Failed to parse path in group. Error: {e}")
 
         # Fallback if nothing was found
@@ -135,7 +145,7 @@ class SvgMerge:
         return [min_x, min_y, max_x, max_y]
 
     @staticmethod
-    def extract_elements(svg_files):
+    def extract_elements(svg_files, *, strict=False):
         """
         Extract all group elements from the SVG
         """
@@ -143,7 +153,7 @@ class SvgMerge:
         for file in svg_files:
             groups, tree = SvgMerge.parse_svg_groups(file)
             for g in groups:
-                bbox = SvgMerge.get_bbox_of_group(g)
+                bbox = SvgMerge.get_bbox_of_group(g, strict=strict)
                 width = bbox[2] - bbox[0]
                 height = bbox[3] - bbox[1]
                 style = g.attrib.get("style", '')
@@ -174,7 +184,7 @@ class SvgMerge:
             raise RuntimeError("invalid pack algorithm specified")
 
         packer = newPacker(
-            rotation=rotation, # rotating packing is still a WIP
+            rotation=rotation,
             pack_algo=pack_algo,
             bin_algo=bin_algo
         )
@@ -184,15 +194,18 @@ class SvgMerge:
         packer.pack()
 
         packed = []
+        by_id = {element['id']: element for element in elements}
         for bid, abin in enumerate(packer):
             for rect in abin:
                 x, y, packed_w, packed_h, rid = rect.x, rect.y, rect.width, rect.height, rect.rid
-                elem = next(e for e in elements if e['id'] == rid)
+                elem = by_id[rid]
 
                 original_w = elem['width'] + (margin*2)
                 original_h = elem['height']+ (margin*2)
                 rotated = (
-                    round(packed_w) == round(original_h) and round(packed_h) == round(original_w)
+                    not math.isclose(packed_w, original_w, abs_tol=1e-8)
+                    and math.isclose(packed_w, original_h, abs_tol=1e-8)
+                    and math.isclose(packed_h, original_w, abs_tol=1e-8)
                 )
 
                 packed.append({
@@ -204,6 +217,36 @@ class SvgMerge:
                     'rotated': rotated
                 })
         return packed
+
+    def placement_plan(self):
+        elements = self.extract_elements(self.cuts, strict=True)
+        for element in elements:
+            group_id = element['group'].get('id')
+            source = Path(element['source_file']).name
+            element.update(id=f'{source}:{group_id}', source=source, group_id=group_id)
+
+        # Padding belongs between neighboring contours. Give the outermost
+        # rectangles half a gap back so edge clearance remains independent.
+        edge = self.edge_clearance
+        gap = self.part_spacing
+        available_x = self.panel_width - 2 * edge
+        available_y = self.panel_height - 2 * edge
+        if min(available_x, available_y) <= 0 or edge < 0 or gap < 0:
+            raise ValueError('Sheet clearance leaves no usable panel area')
+        packed = self.pack_elements(elements, available_x + gap, available_y + gap,
+                                    gap / 2, self.rotation, self.bin_algo, self.pack_algo)
+        placements = []
+        for item in packed:
+            item = dict(item)
+            element = item.pop('element')
+            item.pop('style')
+            item.update({key: element[key] for key in ('id', 'source', 'group_id', 'bbox')})
+            item['x'] += edge
+            item['y'] += edge
+            placements.append(item)
+        placed_ids = {item['id'] for item in placements}
+        return {'placements': placements,
+                'unplaced': [element['id'] for element in elements if element['id'] not in placed_ids]}
 
     @staticmethod
     def create_output_svg(packed_elements, box_width, box_height, margin, include_debug_bbox=False):
@@ -308,6 +351,10 @@ class SvgMerge:
         if self.args is None:
             raise RuntimeError("parseArgs must be called first")
 
+        if self.placement_json:
+            self.result_plan = self.placement_plan()
+            return
+
         files = set(files)
 
         # convert width/height in mm to pixels
@@ -339,6 +386,8 @@ class SvgMerge:
             )
 
     def close(self):
+        if self.placement_json:
+            return io.BytesIO(json.dumps(self.result_plan).encode('utf-8'))
         result = io.BytesIO()
         self.result_svg.write(result, encoding='utf-8', xml_declaration=True)
         return result

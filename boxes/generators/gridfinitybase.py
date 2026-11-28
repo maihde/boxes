@@ -1,4 +1,6 @@
 # Copyright (C) 2013-2014 Florian Festi
+# PlyFinity changes (2026-11-27): center fractional borders, guard tight panel sizes,
+# and generate the backing layer for split refined baseplates.
 #
 #   This program is free software: you can redistribute it and/or modify
 #   it under the terms of the GNU General Public License as published by
@@ -233,10 +235,11 @@ class GridfinityBase(Boxes):
 
         self.exact_size = ((self.size_x == self.x*self.pitch) and (self.size_y == self.y*self.pitch))
 
+        split = self.panel_x != 0 and self.panel_y != 0
         # make tabs for refined bases if:
         # - height is 0 (no need for dovetails if there are walls), and
         # - the box is exact sized (no need for dovetails if the box is not exactly on pitch)
-        if self.h == 0 and self.base_type == "refined" and self.exact_size:
+        if not split and self.h == 0 and self.base_type == "refined" and self.exact_size:
             num_tabs = 8
             for ii in range(num_tabs):
                 dontdraw = self.move(17, 14, "right", before=True)
@@ -245,7 +248,7 @@ class GridfinityBase(Boxes):
                 self.move(17, 14, "right")
             self.moveTo(-(17+self.spacing)*8, 15)
 
-        if self.panel_x != 0 and self.panel_y != 0:
+        if split:
             self.render_split(self.size_x, self.size_y, self.h, self.x, self.y, self.pitch, self.m)
         else:
             self.render_unsplit(self.size_x, self.size_y, self.h, self.x, self.y, self.pitch, self.m)
@@ -262,66 +265,21 @@ class GridfinityBase(Boxes):
         pad_x = x - (nx * pitch)
         pad_y = y - (ny * pitch)
         # compute maximum number of grids in each panel
-        panel_nx = ((self.panel_x - pad_x) // pitch)
-        panel_ny = ((self.panel_y -pad_y) // pitch)
+        # Keep a one-cell candidate for tight stock. The caller can check
+        # the finished contour, including its joint, against the stock.
+        panel_nx = max(1, (self.panel_x - pad_x) // pitch)
+        panel_ny = max(1, (self.panel_y - pad_y) // pitch)
 
         # Sub-divide the larger Grid into approximately equal sized segments
         # in both X and Y direction, not exceeding the provided panel size
         segments_cols, segments_rows, segments = self.subdivide_grid(nx, ny, panel_nx, panel_ny)
 
-        # Render the primary grid
-        for row in range(segments_rows):
-            t0 = "e" if row == 0 else ("d" if self.panel_edge != "e" else "e")
-            t2 = "e" if row == segments_rows - 1 else ("D" if self.panel_edge != "e" else "e")
-
-            segment_pad_bottom, segment_pad_top = 0, 0
-            if (row == 0):
-                segment_pad_bottom = pad_y // 2
-            if (row == segments_rows - 1):
-                segment_pad_top = pad_y // 2
-
-            with self.saved_context():
-                for col in range(segments_cols):
-                    nx, ny = segments[(col, row)][2:4]
-                    t1 = "e" if col == segments_cols - 1 else ("d" if self.panel_edge != "e" else "e")
-                    t3 = "e" if col == 0 else ("D" if self.panel_edge != "e" else "e")
-
-                    segment_pad_left, segment_pad_right = 0, 0
-                    if (col == 0):
-                        segment_pad_left = pad_x // 2
-                    if (col == segments_cols - 1):
-                        segment_pad_right = pad_x // 2
-
-                    box_width = nx * self.pitch + segment_pad_left + segment_pad_right
-                    box_height = ny * self.pitch + segment_pad_bottom + segment_pad_top
-
-                    self.rectangularWall(
-                        box_width,
-                        box_height,
-                        [t0, t1, t2, t3],
-                        callback=[
-                            partial(
-                                self.generate_grid,
-                                nx, ny,
-                                segment_pad_left,
-                                segment_pad_bottom
-                            )
-                        ]
-                    )
-                    self.rectangularWall(
-                        box_width,
-                        box_height,
-                        [t0, t1, t2, t3],
-                        move="right only",
-                        label=str((row, col))
-                    )
-            self.rectangularWall(
-                box_width,
-                box_height,
-                [t0, t1, t2, t3],
-                move="up only",
-                label=str((row, col))
-            )
+        self.render_split_layer(segments_cols, segments_rows, segments, pad_x, pad_y, self.generate_grid)
+        if h == 0 and self.base_type == "refined":
+            # The split contour already supplies the joints. Match the primary
+            # layer's seams and omit the unsplit plate's loose connector tabs.
+            backing_grid = partial(self.generate_refined_grid, dovetails=False)
+            self.render_split_layer(segments_cols, segments_rows, segments, pad_x, pad_y, backing_grid)
 
         # If requested, render the walls and floor
         if h > 0:
@@ -453,6 +411,26 @@ class GridfinityBase(Boxes):
         # TODO - Lid not supported in split mode
         # self.lid(x, y)
 
+    def render_split_layer(self, columns, rows, segments, pad_x, pad_y, generate_grid):
+        for row in range(rows):
+            bottom = pad_y / 2 if row == 0 else 0
+            top = pad_y / 2 if row == rows - 1 else 0
+            t0 = "e" if row == 0 or self.panel_edge == "e" else "d"
+            t2 = "e" if row == rows - 1 or self.panel_edge == "e" else "D"
+            with self.saved_context():
+                for col in range(columns):
+                    _, _, nx, ny = segments[(col, row)]
+                    left = pad_x / 2 if col == 0 else 0
+                    right = pad_x / 2 if col == columns - 1 else 0
+                    t1 = "e" if col == columns - 1 or self.panel_edge == "e" else "d"
+                    t3 = "e" if col == 0 or self.panel_edge == "e" else "D"
+                    width = nx * self.pitch + left + right
+                    height = ny * self.pitch + bottom + top
+                    edges = [t0, t1, t2, t3]
+                    self.rectangularWall(width, height, edges, callback=[partial(generate_grid, nx, ny, left, bottom)],
+                                         move="right")
+            self.rectangularWall(width, height, edges, move="up only")
+
     def render_unsplit(self, x, y, h, nx, ny, pitch, margin):
         """
         x : base width in mm
@@ -466,8 +444,8 @@ class GridfinityBase(Boxes):
         b = self.edges.get(self.bottom_edge, self.edges["F"])
         sideedge = "F" # if self.vertical_edges == "finger joints" else "h"
 
-        shift_x = (x - (nx * pitch)) // 2
-        shift_y = (y - (ny * pitch)) // 2
+        shift_x = (x - (nx * pitch)) / 2
+        shift_y = (y - (ny * pitch)) / 2
 
         self.rectangularWall(
             x,
